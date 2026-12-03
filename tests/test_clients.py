@@ -83,6 +83,21 @@ class TelegramTests(unittest.TestCase):
         self.assertEqual(len(s.requests), 2)
         self.assertEqual(sleeps, [8.0])
 
+    def test_check_posts_nothing_to_the_chat(self):
+        s = self.serve()
+        s.responses = [(200, {"ok": True, "result": {"id": -100500, "title": "Degen Private", "type": "supergroup"}})]
+        self.assertEqual(self.notifier(s).check(), "Degen Private")
+        path, body = s.requests[0]
+        self.assertEqual(path, f"/bot{SECRET}/getChat")
+        self.assertEqual(body, {"chat_id": "-100500"})
+
+    def test_check_reports_a_bad_token(self):
+        s = self.serve((401, {"ok": False, "error_code": 401, "description": "Unauthorized"}))
+        with self.assertRaises(TelegramError) as cm:
+            self.notifier(s).check()
+        self.assertIn("Unauthorized", str(cm.exception))
+        self.assertNotIn(SECRET, str(cm.exception))
+
     def test_server_errors_are_retried_then_raise(self):
         s = self.serve((502, {"ok": False}), (502, {"ok": False}), (502, {"ok": False}))
         with self.assertRaises(TelegramError):
@@ -159,6 +174,15 @@ class HyperliquidTests(unittest.TestCase):
         self.assertEqual(c.position("xyz:CL")["szi"], "-1")
         self.assertEqual(seen[0]["dex"], "xyz")
         self.assertIsNone(c.position("xyz:GOLD"))
+
+    def test_order_status(self):
+        reply = {"status": "order", "order": {"order": {"oid": 5}, "status": "canceled", "statusTimestamp": 1796306939853}}
+        c = HyperliquidClient("0xabc", transport=lambda p: reply if p == {"type": "orderStatus", "user": "0xabc", "oid": 5} else None)
+        self.assertEqual(c.order_status(5), ("canceled", 1796306939853))
+
+    def test_order_status_of_an_unknown_order(self):
+        c = HyperliquidClient("0x1", transport=lambda p: {"status": "unknownOid"})
+        self.assertEqual(c.order_status(1), ("unknownOid", 0))
 
     def test_coin_helpers(self):
         self.assertEqual(coin_dex("xyz:AAPL"), "xyz")

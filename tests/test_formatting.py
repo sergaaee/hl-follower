@@ -88,15 +88,75 @@ class OrderTextTests(unittest.TestCase):
         self.assertNotIn("по рынку", t)
 
 
-class StartupTests(unittest.TestCase):
-    def test_startup(self):
-        pos = [{"coin": "xyz:XYZ100", "szi": "-0.0262", "entryPx": "27190.0", "leverage": {"type": "cross", "value": 10}}]
-        t = F.format_startup("0xabc", pos, 5, 60)
-        self.assertIn("Опрос: каждые 60 с", t)
-        self.assertIn("• xyz:XYZ100 SHORT 0.0262 @ 27190 (10x cross)", t)
-        self.assertIn("Открытых ордеров: 5", t)
-        self.assertIn("Открытых позиций нет", F.format_startup("0xabc", [], 0, 60))
-        self.assertNotIn("позиц", F.format_startup("0xabc", None, None, 60))
+class OrderClassTests(unittest.TestCase):
+    POS_LONG = {"szi": "1", "entryPx": "100"}
+    POS_SHORT = {"szi": "-1", "entryPx": "100"}
+
+    def limit(self, side, px, **kw):
+        return order(side=side, px=px, reduceOnly=True, **kw)
+
+    def test_trigger_types_are_named_exactly(self):
+        self.assertEqual(F.order_class(order(otype="Stop Market", isTrigger=True)), "sl")
+        self.assertEqual(F.order_class(order(otype="Stop Limit", isTrigger=True)), "sl")
+        self.assertEqual(F.order_class(order(otype="Take Profit Market", isTrigger=True)), "tp")
+        self.assertEqual(F.order_class(order(otype="Take Profit Limit", isTrigger=True)), "tp")
+        # classification must not depend on the isTrigger flag
+        self.assertEqual(F.order_class(order(otype="Take Profit Market", isTrigger=False)), "tp")
+
+    def test_reduce_only_limit_on_profit_side_is_a_take_profit(self):
+        self.assertEqual(F.order_class(self.limit("A", "110"), self.POS_LONG), "tp_limit")
+        self.assertEqual(F.order_class(self.limit("B", "90"), self.POS_SHORT), "tp_limit")
+
+    def test_reduce_only_limit_elsewhere_is_just_a_closing_order(self):
+        self.assertEqual(F.order_class(self.limit("A", "95"), self.POS_LONG), "close_limit")
+        self.assertEqual(F.order_class(self.limit("B", "105"), self.POS_SHORT), "close_limit")
+        self.assertEqual(F.order_class(self.limit("A", "110"), None), "close_limit")
+        self.assertEqual(F.order_class(self.limit("A", "110"), self.POS_SHORT), "close_limit")
+
+    def test_plain_limit_and_generic_trigger(self):
+        self.assertEqual(F.order_class(order()), "plain")
+        self.assertEqual(F.order_class(order(otype="Something Else", isTrigger=True)), "trigger")
+
+    def test_titles(self):
+        t = F.format_order(self.limit("A", "110", sz="0.5"), UTC, "tp_limit")
+        self.assertIn("🎯 <b>Тейк-профит (лимитный)</b>", t)
+        self.assertIn("SELL Limit · 0.5 @ 110", t)
+        self.assertIn("🎯 <b>Тейк-профит</b>", F.format_order(order(otype="Take Profit Market", isTrigger=True, triggerPx="1"), UTC))
+        self.assertIn("🛑 <b>Стоп-лосс</b>", F.format_order(order(otype="Stop Market", isTrigger=True, triggerPx="1"), UTC))
+
+
+class CancellationTextTests(unittest.TestCase):
+    def test_manual_cancel_of_a_plain_order(self):
+        t = F.format_cancellations([(order(coin="BTC", sz="0.01101", px="51000"), "plain")], "canceled", 1796306939853, UTC)
+        self.assertIn("🚫 <b>Отменён ордер</b> · <b>BTC</b>", t)
+        self.assertIn("BUY Limit · 0.01101 @ 51000", t)
+        self.assertNotIn("Причина", t)  # a cancel by the user needs no explanation
+
+    def test_cancel_names_the_kind_of_order(self):
+        sl = order(side="A", sz="0.0", otype="Stop Market", isTrigger=True, isPositionTpsl=True, triggerPx="48000")
+        t = F.format_cancellations([(sl, "sl")], "canceled", 1, UTC)
+        self.assertIn("🚫 <b>Отменён стоп-лосс</b>", t)
+        self.assertIn("Триггер: 48000 → по рынку", t)
+        t = F.format_cancellations([(order(side="A", otype="Take Profit Market", isTrigger=True, triggerPx="9"), "tp")], "canceled", 1, UTC)
+        self.assertIn("🚫 <b>Отменён тейк-профит</b>", t)
+
+    def test_automatic_reasons(self):
+        o = [(order(), "plain")]
+        self.assertIn("Причина: сработал парный ордер", F.format_cancellations(o, "siblingFilledCanceled", 1, UTC))
+        self.assertIn("Причина: позиция закрыта", F.format_cancellations(o, "reduceOnlyCanceled", 1, UTC))
+        self.assertIn("Причина: someNewCanceled", F.format_cancellations(o, "someNewCanceled", 1, UTC))
+
+    def test_a_ladder_is_one_message(self):
+        items = [(order(oid=i, side="A", sz="1", px=str(100 + i), reduceOnly=True), "tp_limit") for i in range(12)]
+        t = F.format_cancellations(items, "reduceOnlyCanceled", 1, UTC)
+        self.assertIn("Отменено ордеров: 12", t)
+        self.assertEqual(t.count("• тейк-профит (лимитный) SELL 1 @"), 10)
+        self.assertIn("… и ещё 2", t)
+
+    def test_trigger_in_a_list_shows_trigger_price(self):
+        sl = order(side="A", sz="0.0", otype="Stop Market", isTrigger=True, isPositionTpsl=True, triggerPx="48000")
+        t = F.format_cancellations([(sl, "sl"), (order(), "plain")], "canceled", 1, UTC)
+        self.assertIn("• стоп-лосс SELL вся позиция триггер 48000", t)
 
 
 if __name__ == "__main__":

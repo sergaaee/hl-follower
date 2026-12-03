@@ -115,11 +115,10 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(sig, lambda *_: stop.set())
 
     log.info("Слежу за %s каждые %g с", cfg.wallet, cfg.poll_interval)
-    try:
-        notifier.send(monitor.startup_text(cfg.wallet, cfg.poll_interval))
+    try:  # nothing is posted to the chat on startup (it would reveal the wallet); this only checks access
+        log.info("Telegram: чат «%s» доступен", notifier.check())
     except TelegramError as exc:
-        # most likely wrong token / chat id / thread id: say so loudly but keep running
-        log.error("Стартовое сообщение не доставлено: %s — проверьте TELEGRAM_* в .env", exc)
+        log.error("Telegram: %s — проверьте TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID в .env (бот продолжит попытки)", exc)
     run_loop(monitor, notifier, cfg.poll_interval, stop)
     log.info("Остановлено")
     return 0

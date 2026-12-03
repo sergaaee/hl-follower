@@ -138,42 +138,88 @@ def format_trade(t: TradeGroup, pos: dict | None, tz: tzinfo) -> str:
     return "\n".join(line for line in lines if line)
 
 
-def format_order(o: dict, tz: tzinfo) -> str:
+# class key -> (icon, title of a new order, noun used in cancellation messages)
+ORDER_CLASSES = {
+    "sl": ("🛑", "Стоп-лосс", "стоп-лосс"),
+    "tp": ("🎯", "Тейк-профит", "тейк-профит"),
+    "tp_limit": ("🎯", "Тейк-профит (лимитный)", "тейк-профит (лимитный)"),
+    "trigger": ("⏰", "Триггер-ордер", "триггер-ордер"),
+    "close_limit": ("📤", "Лимитный ордер на закрытие", "лимитный ордер на закрытие"),
+    "plain": ("📝", "Новый ордер", "ордер"),
+}
+
+# status reported by Hyperliquid's orderStatus -> human reason. None = cancelled by the user.
+CANCEL_REASONS = {
+    "canceled": None,
+    "reduceOnlyCanceled": "позиция закрыта или уменьшена — reduce-only ордер снят автоматически",
+    "siblingFilledCanceled": "сработал парный ордер (стоп/тейк)",
+    "marginCanceled": "не хватает маржи",
+    "liquidatedCanceled": "ликвидация",
+    "selfTradeCanceled": "защита от самосделки",
+    "openInterestCapCanceled": "достигнут лимит open interest",
+    "delistedCanceled": "актив снят с торгов",
+    "scheduledCancel": "сработала запланированная отмена (dead man's switch)",
+    "vaultWithdrawalCanceled": "вывод средств из вольта",
+}
+MAX_LISTED_CANCELS = 10
+
+
+def is_trigger_order(o: dict) -> bool:
+    return bool(o.get("isTrigger")) or o.get("orderType", "").lower().startswith(("stop", "take profit"))
+
+
+def needs_position_context(o: dict) -> bool:
+    """A reduce-only resting limit order may be a take-profit: deciding needs the position's entry price."""
+    return bool(o.get("reduceOnly")) and not is_trigger_order(o)
+
+
+def order_class(o: dict, pos: dict | None = None) -> str:
+    """Stop-loss / take-profit / trigger / take-profit-by-limit / closing limit / plain order."""
+    lower = o.get("orderType", "").lower()
+    if lower.startswith("take profit"):
+        return "tp"
+    if lower.startswith("stop"):
+        return "sl"
+    if o.get("isTrigger"):
+        return "trigger"
+    if o.get("reduceOnly"):
+        return "tp_limit" if _on_profit_side(o, pos) else "close_limit"
+    return "plain"
+
+
+def _on_profit_side(o: dict, pos: dict | None) -> bool:
+    """Reduce-only limit that closes the position at a better price than its entry = a take-profit."""
+    if not pos or not pos.get("entryPx") or not pos.get("szi"):
+        return False
+    size, entry, price = Decimal(str(pos["szi"])), Decimal(str(pos["entryPx"])), Decimal(str(o["limitPx"]))
+    if o["side"] == "A" and size > 0:  # selling a long
+        return price > entry
+    if o["side"] == "B" and size < 0:  # buying back a short
+        return price < entry
+    return False
+
+
+def _order_lines(o: dict) -> list[str]:
     otype = o.get("orderType", "")
     lower = otype.lower()
-    is_trigger = bool(o.get("isTrigger"))
+    trigger = is_trigger_order(o)
     side = o["side"]
     closes = "LONG" if side == "A" else "SHORT"  # which position a SELL/BUY would reduce
-    coin = f"<b>{esc(o['coin'])}</b>"
-
-    if lower.startswith("take profit"):
-        title = "🎯 <b>Тейк-профит</b>"
-    elif lower.startswith("stop"):
-        title = "🛑 <b>Стоп-лосс</b>"
-    elif is_trigger:
-        title = "⏰ <b>Триггер-ордер</b>"
-    else:
-        title = "📝 <b>Новый ордер</b>"
-    lines = [f"{title} · {coin}"]
-
     size = Decimal(str(o.get("sz", 0)))
     limit_px = Decimal(str(o.get("limitPx", 0)))
-    whole_position = bool(o.get("isPositionTpsl")) or (is_trigger and size == 0)
-    size_text = "вся позиция" if whole_position else esc(num(size))
+    whole_position = bool(o.get("isPositionTpsl")) or (trigger and size == 0)
 
-    head = f"{_side_word(side)} {esc(otype)} · {size_text}"
-    if not is_trigger or "limit" in lower:
+    head = f"{_side_word(side)} {esc(otype)} · {'вся позиция' if whole_position else esc(num(size))}"
+    if not trigger or "limit" in lower:
         head += f" @ {esc(px(limit_px))}"
-    if not is_trigger and o.get("tif") and o["tif"] != "Gtc":
+    if not trigger and o.get("tif") and o["tif"] != "Gtc":
         head += f" ({esc(str(o['tif']).upper())})"
-    lines.append(head)
+    lines = [head]
 
-    if is_trigger:
+    if trigger:
         cond = o.get("triggerCondition")
-        trig = f"Триггер: {esc(cond) if cond and cond != 'N/A' else esc(px(o.get('triggerPx', 0)))}"
-        if "market" in lower:
-            trig += " → по рынку"
-        lines.append(trig)
+        shown = esc(cond) if cond and cond not in ("N/A", "Triggered") else esc(px(o.get("triggerPx", 0)))
+        lines.append(f"Триггер: {shown}" + (" → по рынку" if "market" in lower else ""))
     elif not whole_position and size and limit_px:
         lines.append(f"Сумма: ~{esc(usd(size * limit_px))}")
 
@@ -181,25 +227,42 @@ def format_order(o: dict, tz: tzinfo) -> str:
         lines.append(f"reduce-only (закрывает {closes})")
     elif whole_position:
         lines.append(f"закрывает {closes}")
+    return lines
 
+
+def format_order(o: dict, tz: tzinfo, cls: str | None = None) -> str:
+    icon, title, _ = ORDER_CLASSES[cls or order_class(o)]
+    lines = [f"{icon} <b>{title}</b> · <b>{esc(o['coin'])}</b>", *_order_lines(o)]
     lines.append(esc(fmt_time(o.get("timestamp", 0), tz)))
     return "\n".join(lines)
 
 
-def format_startup(wallet: str, positions: list[dict] | None, n_orders: int | None, interval: float) -> str:
-    lines = ["🤖 <b>Мониторинг запущен</b>", f"Кошелёк: <code>{esc(wallet)}</code>", f"Опрос: каждые {interval:g} с"]
-    if positions is not None:
-        if positions:
-            lines.append(f"Открытые позиции ({len(positions)}):")
-            for p in positions:
-                size = Decimal(str(p["szi"]))
-                lev = _leverage(p)
-                lines.append(
-                    f"• {esc(p['coin'])} {_pos_side(size)} {esc(num(abs(size)))} @ {esc(px(p['entryPx']))}"
-                    + (f" ({esc(lev)})" if lev else "")
-                )
-        else:
-            lines.append("Открытых позиций нет")
-    if n_orders is not None:
-        lines.append(f"Открытых ордеров: {n_orders}")
+def _short_order(o: dict, cls: str) -> str:
+    noun = ORDER_CLASSES[cls][2]
+    size = Decimal(str(o.get("sz", 0)))
+    whole = bool(o.get("isPositionTpsl")) or (is_trigger_order(o) and size == 0)
+    lower = o.get("orderType", "").lower()
+    where = (
+        f"триггер {px(o.get('triggerPx', 0))}"
+        if is_trigger_order(o) and "limit" not in lower
+        else f"@ {px(o.get('limitPx', 0))}"
+    )
+    return f"{noun} {_side_word(o['side'])} {'вся позиция' if whole else num(size)} {where}"
+
+
+def format_cancellations(items: list[tuple[dict, str]], status: str, ts: int, tz: tzinfo) -> str:
+    """items: (order snapshot, class key) of orders of ONE coin that vanished with the same status."""
+    reason = CANCEL_REASONS.get(status, status)  # unknown statuses are shown raw
+    coin = f"<b>{esc(items[0][0]['coin'])}</b>"
+    if len(items) == 1:
+        o, cls = items[0]
+        lines = [f"🚫 <b>Отменён {ORDER_CLASSES[cls][2]}</b> · {coin}", *_order_lines(o)]
+    else:
+        lines = [f"🚫 <b>Отменено ордеров: {len(items)}</b> · {coin}"]
+        lines += [f"• {esc(_short_order(o, cls))}" for o, cls in items[:MAX_LISTED_CANCELS]]
+        if len(items) > MAX_LISTED_CANCELS:
+            lines.append(f"… и ещё {len(items) - MAX_LISTED_CANCELS}")
+    if reason:
+        lines.append(f"Причина: {esc(reason)}")
+    lines.append(esc(fmt_time(ts, tz)))
     return "\n".join(lines)

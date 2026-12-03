@@ -117,10 +117,6 @@ class HyperliquidClient:
             raise HyperliquidError(f"clearinghouseState: неожиданный ответ {str(data)[:200]}")
         return data
 
-    def perp_dex_names(self) -> list[str]:
-        data = self._info({"type": "perpDexs"})
-        return [d["name"] for d in data if isinstance(d, dict) and d.get("name")]
-
     def position(self, coin: str) -> dict | None:
         """Current position for a perp coin (leverage, liquidation price, ...) or None."""
         state = self.clearinghouse_state(coin_dex(coin))
@@ -130,10 +126,15 @@ class HyperliquidClient:
                 return pos
         return None
 
-    def all_positions(self) -> list[dict]:
-        """Open positions across the main dex and every HIP-3 dex."""
-        positions: list[dict] = []
-        for dex in [""] + self.perp_dex_names():
-            state = self.clearinghouse_state(dex)
-            positions.extend(ap["position"] for ap in state.get("assetPositions", []))
-        return positions
+    def order_status(self, oid: int) -> tuple[str, int]:
+        """(status, statusTimestamp) of an order, e.g. ('canceled', ms), ('filled', ms), ('open', ms).
+
+        Orders the exchange does not know about come back as ('unknownOid', 0).
+        """
+        data = self._info({"type": "orderStatus", "user": self.wallet, "oid": oid})
+        if not isinstance(data, dict):
+            raise HyperliquidError(f"orderStatus: неожиданный ответ {str(data)[:200]}")
+        if data.get("status") != "order":
+            return str(data.get("status", "unknown")), 0
+        inner = data["order"]
+        return str(inner["status"]), int(inner.get("statusTimestamp", 0))

@@ -16,6 +16,8 @@ class FakeHL:
         self.orders, self.fills, self.positions = [], [], {}
         self.fail = False
         self.fill_queries = []
+        self.statuses = {}  # oid -> (status, ts) returned by order_status
+        self.status_fail = False
 
     def open_orders(self):
         if self.fail:
@@ -29,8 +31,10 @@ class FakeHL:
     def position(self, coin):
         return self.positions.get(coin)
 
-    def all_positions(self):
-        return list(self.positions.values())
+    def order_status(self, oid):
+        if self.status_fail:
+            raise HyperliquidError("status down")
+        return self.statuses.get(oid, ("unknownOid", 0))
 
 
 class FakeNotifier:
@@ -81,7 +85,8 @@ class MonitorTests(unittest.TestCase):
         self.assertIn("Новая позиция", self.tg.sent[0])
         self.assertIn("ликвидация: 40000", self.tg.sent[0])
         self.assertIn("Стоп-лосс", self.tg.sent[1])
-        self.assertIn("Новый ордер", self.tg.sent[2])
+        # reduce-only limit and no entry price in the position context -> cannot call it a take-profit
+        self.assertIn("Лимитный ордер на закрытие", self.tg.sent[2])
 
     def test_nothing_is_reported_twice(self):
         self.monitor.poll_once()
@@ -157,6 +162,7 @@ class MonitorTests(unittest.TestCase):
         self.tick(minutes=60 * 24 * 10)  # 10 days later, order still open
         self.assertIn("1", self.monitor.state.announced_orders)
         self.hl.orders = []
+        self.hl.statuses[1] = ("filled", NOW)  # resolved -> no longer tracked -> its id can be forgotten
         self.tick()
         self.assertNotIn("1", self.monitor.state.announced_orders)
 
@@ -166,12 +172,133 @@ class MonitorTests(unittest.TestCase):
         self.hl.fills = [fill(tid=1, time=NOW - 1000)]
         self.assertEqual(m.poll_once(), 0)
 
-    def test_startup_text(self):
-        self.hl.positions["BTC"] = {"coin": "BTC", "szi": "0.1", "entryPx": "50000.0"}
-        self.hl.orders = [order(oid=1), order(oid=2)]
-        text = self.monitor.startup_text("0xabc", 60)
-        self.assertIn("BTC LONG 0.1 @ 50000", text)
-        self.assertIn("Открытых ордеров: 2", text)
+    # ---- cancellations ----------------------------------------------------
+    def test_cancelled_order_is_reported(self):
+        self.hl.orders = [order(oid=7, coin="BTC", sz="0.01101", px="51000")]
+        self.monitor.poll_once()  # baseline: the order is already open
+        self.hl.orders = []
+        self.hl.statuses[7] = ("canceled", NOW + 5_000)
+        self.assertEqual(self.tick(), 1)
+        self.assertIn("🚫 <b>Отменён ордер</b> · <b>BTC</b>", self.tg.sent[0])
+        self.assertIn("0.01101 @ 51000", self.tg.sent[0])
+        self.assertEqual(self.tick(), 0)  # reported once
+
+    def test_cancelling_a_stop_loss_says_stop_loss(self):
+        self.monitor.poll_once()
+        t = NOW + 1000
+        self.hl.orders = [order(oid=3, coin="BTC", side="A", sz="0.0", otype="Stop Market", isTrigger=True,
+                                isPositionTpsl=True, reduceOnly=True, triggerPx="48000",
+                                triggerCondition="Price below 48000", ts=t)]
+        self.tick()
+        self.assertIn("Стоп-лосс", self.tg.sent[0])
+        self.hl.orders = []
+        self.hl.statuses[3] = ("canceled", t + 5000)
+        self.tick()
+        self.assertIn("🚫 <b>Отменён стоп-лосс</b>", self.tg.sent[1])
+
+    def test_filled_and_triggered_orders_are_silent(self):
+        self.hl.orders = [order(oid=1), order(oid=2, otype="Stop Market", isTrigger=True, triggerPx="1")]
+        self.monitor.poll_once()
+        self.hl.orders = []
+        self.hl.statuses.update({1: ("filled", NOW), 2: ("triggered", NOW)})
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(self.monitor.state.open_orders, {})
+
+    def test_cancellations_of_one_coin_are_merged(self):
+        self.hl.orders = [order(oid=i, coin="BTC", side="A", px=str(60000 + i), reduceOnly=True) for i in (1, 2, 3)] + [order(oid=9, coin="ETH")]
+        self.monitor.poll_once()
+        self.hl.orders = []
+        self.hl.statuses.update({1: ("reduceOnlyCanceled", NOW + 1), 2: ("reduceOnlyCanceled", NOW + 2),
+                                 3: ("reduceOnlyCanceled", NOW + 3), 9: ("canceled", NOW + 4)})
+        self.assertEqual(self.tick(), 2)  # BTC ladder + the single ETH order
+        texts = "\n".join(self.tg.sent)
+        self.assertIn("Отменено ордеров: 3", texts)
+        self.assertIn("Отменён ордер</b> · <b>ETH</b>", texts)
+
+    def test_status_lookup_failure_is_retried(self):
+        self.hl.orders = [order(oid=7)]
+        self.monitor.poll_once()
+        self.hl.orders = []
+        self.hl.status_fail = True
+        self.assertEqual(self.tick(), 0)
+        self.hl.status_fail = False
+        self.hl.statuses[7] = ("canceled", NOW + 1)
+        self.assertEqual(self.tick(), 1)
+
+    def test_unsettled_status_is_retried_then_dropped(self):
+        self.hl.orders = [order(oid=7)]
+        self.monitor.poll_once()
+        self.hl.orders = []  # statuses has no entry -> unknownOid
+        for _ in range(5):
+            self.assertEqual(self.tick(), 0)
+        self.assertEqual(self.monitor.state.open_orders, {})
+
+    def test_late_status_is_picked_up(self):
+        self.hl.orders = [order(oid=7)]
+        self.monitor.poll_once()
+        self.hl.orders = []
+        self.assertEqual(self.tick(), 0)  # index has not caught up yet
+        self.hl.statuses[7] = ("canceled", NOW + 1)
+        self.assertEqual(self.tick(), 1)
+
+    def test_cancellation_survives_telegram_outage_and_restart(self):
+        self.hl.orders = [order(oid=7)]
+        self.monitor.poll_once()
+        self.hl.orders = []
+        self.hl.statuses[7] = ("canceled", NOW + 1)
+        self.tg.fail = True
+        self.assertEqual(self.tick(), 0)
+        self.tg.fail = False
+        restarted = self.make()  # state is read back from disk
+        self.clock[0] += 60_000
+        self.assertEqual(restarted.poll_once(), 1)
+        self.assertEqual(restarted.poll_once(), 0)
+
+    def test_order_cancelled_while_the_bot_was_down_is_reported_after_restart(self):
+        self.hl.orders = [order(oid=7)]
+        self.monitor.poll_once()
+        self.hl.orders = []
+        self.hl.statuses[7] = ("canceled", NOW + 1)
+        self.clock[0] += 3 * 3600_000
+        self.assertEqual(self.make().poll_once(), 1)
+
+    def test_state_file_from_the_previous_version_loads_and_tracks_quietly(self):
+        import json
+
+        self.hl.orders = [order(oid=7)]
+        self.monitor.poll_once()
+        raw = json.loads(self.path.read_text())
+        del raw["open_orders"]  # what an older state.json looks like
+        self.path.write_text(json.dumps(raw))
+        m = self.make()
+        self.clock[0] += 60_000
+        self.assertEqual(m.poll_once(), 0)  # no spurious "new order", no lost state
+        self.assertIn("7", m.state.open_orders)
+        self.hl.orders = []
+        self.hl.statuses[7] = ("canceled", NOW + 1)
+        self.clock[0] += 60_000
+        self.assertEqual(m.poll_once(), 1)
+
+    # ---- take-profit / stop labelling ----------------------------------------
+    def test_reduce_only_limit_on_profit_side_is_announced_as_take_profit_and_cancelled_as_one(self):
+        self.monitor.poll_once()
+        self.hl.positions["BTC"] = {"szi": "0.1", "entryPx": "50000.0"}
+        self.hl.orders = [order(oid=4, coin="BTC", side="A", sz="0.05", px="55000", reduceOnly=True, ts=NOW + 10)]
+        self.tick()
+        self.assertIn("🎯 <b>Тейк-профит (лимитный)</b>", self.tg.sent[0])
+        self.hl.positions.clear()  # position closed -> entry price is gone, the stored label must still be used
+        self.hl.orders = []
+        self.hl.statuses[4] = ("reduceOnlyCanceled", NOW + 99)
+        self.tick()
+        self.assertIn("Отменён тейк-профит (лимитный)", self.tg.sent[1])
+        self.assertIn("позиция закрыта", self.tg.sent[1])
+
+    def test_announcing_an_order_never_fails_because_position_lookup_failed(self):
+        self.monitor.poll_once()
+        self.hl.position = lambda coin: (_ for _ in ()).throw(HyperliquidError("x"))
+        self.hl.orders = [order(oid=4, side="A", px="55000", reduceOnly=True, ts=NOW + 10)]
+        self.assertEqual(self.tick(), 1)
+        self.assertIn("Лимитный ордер на закрытие", self.tg.sent[0])
 
 
 if __name__ == "__main__":

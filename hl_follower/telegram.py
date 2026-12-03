@@ -1,4 +1,4 @@
-"""Minimal Telegram Bot API sender (sendMessage into a group, optionally into a topic/thread)."""
+"""Minimal Telegram Bot API client (sendMessage into a group, optionally into a topic/thread)."""
 from __future__ import annotations
 
 import json
@@ -30,7 +30,7 @@ class TelegramNotifier:
         retries: int = 3,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        self._url = f"{api_base}/bot{token}/sendMessage"  # contains the secret: never log it
+        self._endpoint = f"{api_base}/bot{token}"  # contains the secret: never log it
         self.chat_id = chat_id
         self.thread_id = thread_id
         self.timeout = timeout
@@ -49,20 +49,28 @@ class TelegramNotifier:
         return payload
 
     def send(self, text: str) -> None:
-        payload = json.dumps(self.build_payload(text)).encode()
+        self._call("sendMessage", self.build_payload(text))
+
+    def check(self) -> str:
+        """Quietly verify token and chat access (posts nothing). Returns the chat title."""
+        chat = self._call("getChat", {"chat_id": self.chat_id})
+        return str(chat.get("title") or chat.get("username") or chat.get("id"))
+
+    def _call(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        data = json.dumps(payload).encode()
         last_error = "unknown error"
         for attempt in range(self.retries):
             req = urllib.request.Request(
-                self._url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+                f"{self._endpoint}/{method}", data=data, headers={"Content-Type": "application/json"}, method="POST"
             )
             delay = 1.0 * 2**attempt
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                     body = json.loads(resp.read().decode())
                 if body.get("ok"):
-                    return
-                last_error = str(body.get("description"))
-                raise TelegramError(f"sendMessage: {last_error}")
+                    result = body.get("result")
+                    return result if isinstance(result, dict) else {}
+                raise TelegramError(f"{method}: {body.get('description')}")
             except urllib.error.HTTPError as exc:
                 body = _read_json(exc)
                 last_error = f"HTTP {exc.code}: {body.get('description', exc.reason)}"
@@ -70,13 +78,13 @@ class TelegramNotifier:
                     delay = min(float(body.get("parameters", {}).get("retry_after", 5)) + 1, MAX_RETRY_AFTER)
                 elif exc.code < 500:
                     # 400 (bad chat/thread id), 401 (bad token), 403 (bot kicked) — retrying is pointless
-                    raise TelegramError(f"sendMessage: {last_error}") from None
+                    raise TelegramError(f"{method}: {last_error}") from None
             except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, json.JSONDecodeError) as exc:
-                last_error = type(exc).__name__ if not str(exc) else str(exc)
+                last_error = str(exc) or type(exc).__name__
             if attempt < self.retries - 1:
                 log.warning("Telegram: %s — повтор через %.0fс", last_error, delay)
                 self._sleep(delay)
-        raise TelegramError(f"sendMessage: {last_error}")
+        raise TelegramError(f"{method}: {last_error}")
 
 
 def _read_json(exc: urllib.error.HTTPError) -> dict:
@@ -88,7 +96,7 @@ def _read_json(exc: urllib.error.HTTPError) -> dict:
 
 
 class ConsoleNotifier:
-    """Used with --dry-run: prints messages instead of sending them."""
+    """Used with --dry-run / --replay: prints messages instead of sending them."""
 
     def send(self, text: str) -> None:
         import html
@@ -96,3 +104,6 @@ class ConsoleNotifier:
 
         print(html.unescape(re.sub(r"</?[a-z]+>", "", text)))
         print("-" * 40, flush=True)
+
+    def check(self) -> str:
+        return "console"

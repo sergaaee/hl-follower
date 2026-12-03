@@ -1,17 +1,18 @@
-"""One polling cycle: find new fills and new open orders, notify, remember what was reported."""
+"""One polling cycle: find new fills, new open orders and vanished orders, notify, remember what was reported."""
 from __future__ import annotations
 
 import json
 import logging
 import os
 import time
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import tzinfo
 from pathlib import Path
 from typing import Callable, Protocol
 
 from . import formatting
-from .hyperliquid import HyperliquidClient, HyperliquidError
+from .hyperliquid import HyperliquidClient, HyperliquidError, is_spot_coin
 from .telegram import TelegramError
 from .trades import TradeGroup, group_fills
 
@@ -21,6 +22,8 @@ log = logging.getLogger(__name__)
 # so a fill that the API indexes late is not lost.
 OVERLAP_MS = 10 * 60 * 1000
 ORDER_RETENTION_MS = 7 * 24 * 3600 * 1000  # forget closed orders' ids after a week (oids are never reused)
+SILENT_ENDINGS = {"filled", "triggered"}  # an executed order is reported through its fill, not here
+MAX_UNRESOLVED_CHECKS = 5  # polls to wait for orderStatus to settle before giving up on a vanished order
 
 
 class Notifier(Protocol):
@@ -33,6 +36,8 @@ class State:
     last_poll_ms: int = 0
     seen_fills: dict[str, int] = field(default_factory=dict)  # tid -> fill time
     announced_orders: dict[str, int] = field(default_factory=dict)  # oid -> first seen time
+    # orders currently resting on the book: oid -> {"o": order snapshot, "cls": class key, "miss": int}
+    open_orders: dict[str, dict] = field(default_factory=dict)
 
 
 class StateStore:
@@ -51,8 +56,10 @@ class StateStore:
                 last_poll_ms=int(raw["last_poll_ms"]),
                 seen_fills={str(k): int(v) for k, v in raw["seen_fills"].items()},
                 announced_orders={str(k): int(v) for k, v in raw["announced_orders"].items()},
+                # absent in state files written by older versions: filled in silently on the next poll
+                open_orders={str(k): dict(v) for k, v in raw.get("open_orders", {}).items()},
             )
-        except (OSError, ValueError, KeyError, AttributeError) as exc:
+        except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
             log.warning("Файл состояния %s повреждён (%s) — начинаю заново без уведомлений о прошлом", self.path, exc)
             return State()
 
@@ -115,15 +122,21 @@ class Monitor:
         s = self.state
         s.seen_fills = {str(f["tid"]): f["time"] for f in fills}
         s.announced_orders = {str(o["oid"]): started for o in orders}
+        s.open_orders = {str(o["oid"]): self._tracked(o, formatting.order_class(o)) for o in orders}
         s.last_poll_ms = started
         s.initialized = True
         self.store.save(s)
         log.info("Первый запуск: запомнил %d ордеров и %d свежих сделок, уведомления — только о новом", len(orders), len(fills))
 
+    @staticmethod
+    def _tracked(order: dict, cls: str) -> dict:
+        return {"o": order, "cls": cls, "miss": 0}
+
     def _collect(self, orders: list[dict], fills: list[dict]) -> list[_Event]:
         s = self.state
         events: list[_Event] = []
 
+        # --- fills -> trades ---
         new_fills = [f for f in fills if str(f["tid"]) not in s.seen_fills]
         tid_time = {f["tid"]: f["time"] for f in new_fills}
         for g in group_fills(new_fills):
@@ -136,18 +149,26 @@ class Monitor:
                 continue
             events.append(_Event(g.time, 0, lambda g=g: self._render_trade(g), commit))
 
-        for o in orders:
-            oid = str(o["oid"])
-            if oid in s.announced_orders:
-                continue
-            events.append(
-                _Event(
-                    o.get("timestamp", 0),
-                    1,
-                    lambda o=o: formatting.format_order(o, self.tz),
-                    lambda st, oid=oid: st.announced_orders.__setitem__(oid, self._now_ms()),
+        # --- open orders ---
+        current = {str(o["oid"]): o for o in orders}
+        for oid, o in current.items():
+            if oid not in s.announced_orders:
+                holder: dict = {}
+                events.append(
+                    _Event(
+                        o.get("timestamp", 0),
+                        1,
+                        lambda o=o, h=holder: self._render_order(o, h),
+                        lambda st, oid=oid, o=o, h=holder: self._commit_order(st, oid, o, h),
+                    )
                 )
-            )
+            elif oid not in s.open_orders:  # known but untracked (state from an older version): track quietly
+                s.open_orders[oid] = self._tracked(o, formatting.order_class(o))
+            else:  # still resting: keep the freshest snapshot (remaining size changes on partial fills)
+                s.open_orders[oid].update(o=o, miss=0)
+
+        # --- orders that vanished from the book: cancelled? ---
+        events.extend(self._cancellation_events(current))
 
         events.sort(key=lambda e: (e.ts, e.priority))
         return events
@@ -160,6 +181,55 @@ class Monitor:
             except HyperliquidError as exc:  # context is nice-to-have, the notification is not
                 log.warning("Не удалось получить плечо/ликвидацию для %s: %s", g.coin, exc)
         return formatting.format_trade(g, pos, self.tz)
+
+    def _render_order(self, o: dict, holder: dict) -> str:
+        pos = None
+        if formatting.needs_position_context(o) and not is_spot_coin(o["coin"]):
+            try:  # a reduce-only limit on the profit side of the entry price is a take-profit
+                pos = self.hl.position(o["coin"])
+            except HyperliquidError as exc:
+                log.warning("Не удалось получить позицию для %s: %s", o["coin"], exc)
+        holder["cls"] = formatting.order_class(o, pos)
+        return formatting.format_order(o, self.tz, holder["cls"])
+
+    def _commit_order(self, st: State, oid: str, o: dict, holder: dict) -> None:
+        st.announced_orders[oid] = self._now_ms()
+        st.open_orders[oid] = self._tracked(o, holder.get("cls") or formatting.order_class(o))
+
+    def _cancellation_events(self, current: dict[str, dict]) -> list[_Event]:
+        s = self.state
+        by_group: dict[tuple[str, str], list[tuple[str, dict, str, int]]] = defaultdict(list)
+        for oid in [k for k in s.open_orders if k not in current]:
+            tracked = s.open_orders[oid]
+            try:
+                status, ts = self.hl.order_status(int(oid))
+            except HyperliquidError as exc:
+                log.warning("Не удалось узнать статус ордера %s: %s (повторю в следующем цикле)", oid, exc)
+                continue
+            if status in SILENT_ENDINGS:
+                del s.open_orders[oid]
+            elif "cancel" in status.lower() or "reject" in status.lower():
+                by_group[(tracked["o"]["coin"], status)].append((oid, tracked["o"], tracked["cls"], ts or self._now_ms()))
+            else:  # 'open' / 'unknownOid': the order index may lag behind the book for a moment
+                tracked["miss"] += 1
+                if tracked["miss"] >= MAX_UNRESOLVED_CHECKS:
+                    log.warning("Ордер %s пропал из списка, а статус так и не определился (%s) — перестаю следить", oid, status)
+                    del s.open_orders[oid]
+
+        events = []
+        for (_coin, status), rows in by_group.items():
+            oids = [r[0] for r in rows]
+            items = [(r[1], r[2]) for r in rows]
+            ts = min(r[3] for r in rows)
+
+            def commit(st: State, oids: list[str] = oids) -> None:
+                for oid in oids:
+                    st.open_orders.pop(oid, None)
+
+            events.append(
+                _Event(ts, 2, lambda items=items, status=status, ts=ts: formatting.format_cancellations(items, status, ts, self.tz), commit)
+            )
+        return events
 
     def _deliver(self, events: list[_Event]) -> tuple[int, bool]:
         sent = 0
@@ -182,15 +252,5 @@ class Monitor:
         still_open = {str(o["oid"]) for o in open_orders}
         order_cutoff = self._now_ms() - ORDER_RETENTION_MS
         s.announced_orders = {
-            k: t for k, t in s.announced_orders.items() if k in still_open or t >= order_cutoff
+            k: t for k, t in s.announced_orders.items() if k in still_open or k in s.open_orders or t >= order_cutoff
         }
-
-    # -- startup summary -------------------------------------------------------
-    def startup_text(self, wallet: str, interval: float) -> str:
-        try:
-            positions: list[dict] | None = self.hl.all_positions()
-            n_orders: int | None = len(self.hl.open_orders())
-        except HyperliquidError as exc:
-            log.warning("Не удалось получить сводку для стартового сообщения: %s", exc)
-            positions, n_orders = None, None
-        return formatting.format_startup(wallet, positions, n_orders, interval)
