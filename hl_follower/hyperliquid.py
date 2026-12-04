@@ -126,15 +126,26 @@ class HyperliquidClient:
                 return pos
         return None
 
+    def _order_status(self, oid: int) -> dict:
+        data = self._info({"type": "orderStatus", "user": self.wallet, "oid": oid})
+        if not isinstance(data, dict):
+            raise HyperliquidError(f"orderStatus: неожиданный ответ {str(data)[:200]}")
+        return data
+
     def order_status(self, oid: int) -> tuple[str, int]:
         """(status, statusTimestamp) of an order, e.g. ('canceled', ms), ('filled', ms), ('open', ms).
 
         Orders the exchange does not know about come back as ('unknownOid', 0).
         """
-        data = self._info({"type": "orderStatus", "user": self.wallet, "oid": oid})
-        if not isinstance(data, dict):
-            raise HyperliquidError(f"orderStatus: неожиданный ответ {str(data)[:200]}")
+        data = self._order_status(oid)
         if data.get("status") != "order":
             return str(data.get("status", "unknown")), 0
         inner = data["order"]
         return str(inner["status"]), int(inner.get("statusTimestamp", 0))
+
+    def order(self, oid: int) -> dict | None:
+        """The order itself (type, reduce-only, trigger condition, ...) whatever its status, or None."""
+        data = self._order_status(oid)
+        if data.get("status") != "order":
+            return None
+        return data["order"].get("order")

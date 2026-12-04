@@ -180,6 +180,12 @@ class HyperliquidTests(unittest.TestCase):
         c = HyperliquidClient("0xabc", transport=lambda p: reply if p == {"type": "orderStatus", "user": "0xabc", "oid": 5} else None)
         self.assertEqual(c.order_status(5), ("canceled", 1796306939853))
 
+    def test_order_returns_the_original_order_whatever_its_status(self):
+        o = {"oid": 5, "orderType": "Take Profit Market", "triggerCondition": "Triggered"}
+        c = HyperliquidClient("0x1", transport=lambda p: {"status": "order", "order": {"order": o, "status": "filled", "statusTimestamp": 1}})
+        self.assertEqual(c.order(5), o)
+        self.assertIsNone(HyperliquidClient("0x1", transport=lambda p: {"status": "unknownOid"}).order(5))
+
     def test_order_status_of_an_unknown_order(self):
         c = HyperliquidClient("0x1", transport=lambda p: {"status": "unknownOid"})
         self.assertEqual(c.order_status(1), ("unknownOid", 0))
@@ -198,6 +204,13 @@ class ConfigTests(unittest.TestCase):
         c = load_config(self.ENV)
         self.assertEqual(c.wallet, "0xd87746a19d6fa2f4c6f87bcdc3e1c6ff00c103df")
         self.assertEqual((c.poll_interval, c.telegram_thread_id, c.timezone), (60.0, 12, "UTC"))
+
+    def test_settle_seconds(self):
+        self.assertEqual(load_config(self.ENV).settle_seconds, 10.0)
+        self.assertEqual(load_config({**self.ENV, "SETTLE_SECONDS": "0"}).settle_seconds, 0.0)
+        for bad in ("abc", "-1", "61"):
+            with self.assertRaises(ConfigError):
+                load_config({**self.ENV, "SETTLE_SECONDS": bad})
 
     def test_thread_is_optional(self):
         self.assertIsNone(load_config({**self.ENV, "TELEGRAM_THREAD_ID": ""}).telegram_thread_id)

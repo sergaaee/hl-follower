@@ -14,7 +14,7 @@ from typing import Callable, Protocol
 from . import formatting
 from .hyperliquid import HyperliquidClient, HyperliquidError, is_spot_coin
 from .telegram import TelegramError
-from .trades import TradeGroup, group_fills
+from .trades import TradeGroup, close_origin, group_fills
 
 log = logging.getLogger(__name__)
 
@@ -22,7 +22,14 @@ log = logging.getLogger(__name__)
 # so a fill that the API indexes late is not lost.
 OVERLAP_MS = 10 * 60 * 1000
 ORDER_RETENTION_MS = 7 * 24 * 3600 * 1000  # forget closed orders' ids after a week (oids are never reused)
+STARTING_KINDS = {"open", "flip"}  # trades that start a fresh position, which will want a stop/take
 SILENT_ENDINGS = {"filled", "triggered"}  # an executed order is reported through its fill, not here
+# A stop/take counts as "placed with the position" when it was placed from a few seconds before the fill up to
+# this long after it (so a stop set hours later, e.g. while catching up after downtime, is never merged in).
+ORDER_BEFORE_FILL_SLACK_MS = 5_000
+ATTACH_WINDOW_MS = 2 * 60_000
+MOVE_WINDOW_MS = 15_000  # cancel + new stop/take on the same coin and side this close in time = the order was moved
+MOVABLE_CLASSES = {"sl", "tp"}
 MAX_UNRESOLVED_CHECKS = 5  # polls to wait for orderStatus to settle before giving up on a vanished order
 
 
@@ -72,6 +79,17 @@ class StateStore:
 
 
 @dataclass
+class _Gone:
+    """A tracked order that left the book and did not execute (cancelled / rejected)."""
+
+    oid: str
+    o: dict
+    cls: str
+    status: str
+    ts: int
+
+
+@dataclass
 class _Event:
     ts: int
     priority: int  # fills before orders when timestamps are equal
@@ -87,13 +105,17 @@ class Monitor:
         store: StateStore,
         tz: tzinfo,
         *,
+        settle_seconds: float = 10.0,
         now_ms: Callable[[], int] = lambda: int(time.time() * 1000),
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.hl = hl
         self.notifier = notifier
         self.store = store
         self.tz = tz
+        self.settle_seconds = settle_seconds
         self._now_ms = now_ms
+        self._sleep = sleep
         self.state = store.load()
 
     # -- public ------------------------------------------------------------
@@ -108,6 +130,15 @@ class Monitor:
         if not state.initialized:
             self._baseline(started, orders, fills)
             return 0
+
+        if self.settle_seconds > 0 and self._starts_new_position(fills):
+            # A new position usually gets its stop/take within seconds: wait a little, then look again so they
+            # go out in ONE message with the position instead of one message each.
+            self._sleep(self.settle_seconds)
+            try:
+                orders, fills = self.hl.open_orders(), self.hl.fills_since(window_start)
+            except HyperliquidError as exc:
+                log.warning("Не удалось обновить данные после паузы (%s) — отправляю то, что есть", exc)
 
         events = self._collect(orders, fills)
         sent, complete = self._deliver(events)
@@ -132,28 +163,66 @@ class Monitor:
     def _tracked(order: dict, cls: str) -> dict:
         return {"o": order, "cls": cls, "miss": 0}
 
+    def _starts_new_position(self, fills: list[dict]) -> bool:
+        unseen = [f for f in fills if str(f["tid"]) not in self.state.seen_fills]
+        return any(g.notify and g.kind in STARTING_KINDS for g in group_fills(unseen))
+
     def _collect(self, orders: list[dict], fills: list[dict]) -> list[_Event]:
         s = self.state
         events: list[_Event] = []
+
+        current = {str(o["oid"]): o for o in orders}
+        new_orders = {oid: o for oid, o in current.items() if oid not in s.announced_orders}
+        claimed: set[str] = set()  # new orders reported inside a "new position" message
 
         # --- fills -> trades ---
         new_fills = [f for f in fills if str(f["tid"]) not in s.seen_fills]
         tid_time = {f["tid"]: f["time"] for f in new_fills}
         for g in group_fills(new_fills):
-            def commit(st: State, g: TradeGroup = g) -> None:
+            attached: list[dict] = []
+            if g.notify and g.kind in STARTING_KINDS:
+                attached = [
+                    o
+                    for oid, o in new_orders.items()
+                    if oid not in claimed
+                    and o["coin"] == g.coin
+                    and (formatting.is_trigger_order(o) or o.get("reduceOnly"))
+                    and g.time - ORDER_BEFORE_FILL_SLACK_MS <= o.get("timestamp", 0) <= g.time + ATTACH_WINDOW_MS
+                ]
+                claimed.update(str(o["oid"]) for o in attached)
+            holder: dict = {}
+
+            def commit(st: State, g: TradeGroup = g, attached: list[dict] = attached, holder: dict = holder) -> None:
                 for tid in g.tids:
                     st.seen_fills[str(tid)] = tid_time[tid]
+                for o in attached:
+                    self._commit_order(st, str(o["oid"]), o, {"cls": holder.get("cls", {}).get(str(o["oid"]))})
 
             if not g.notify:
                 commit(s)  # e.g. spot dust conversion: remember, don't report
                 continue
-            events.append(_Event(g.time, 0, lambda g=g: self._render_trade(g), commit))
+            events.append(_Event(g.time, 0, lambda g=g, a=attached, h=holder: self._render_trade(g, a, h), commit))
+
+        # --- orders that vanished from the book: cancelled? a stop/take cancelled and re-placed = moved ---
+        gone = self._vanished(current)
+        moves = self._pair_moves({k: o for k, o in new_orders.items() if k not in claimed}, gone)
+        moved_new = {str(n["oid"]) for n, _ in moves}
+        for new, old in moves:
+            events.append(
+                _Event(
+                    new.get("timestamp", 0),
+                    1,
+                    lambda new=new, old=old: self._render_move(old, new),
+                    lambda st, new=new, old=old: self._commit_move(st, old, new),
+                )
+            )
 
         # --- open orders ---
-        current = {str(o["oid"]): o for o in orders}
         for oid, o in current.items():
+            if oid in claimed or oid in moved_new:
+                continue
             if oid not in s.announced_orders:
-                holder: dict = {}
+                holder = {}
                 events.append(
                     _Event(
                         o.get("timestamp", 0),
@@ -167,20 +236,33 @@ class Monitor:
             else:  # still resting: keep the freshest snapshot (remaining size changes on partial fills)
                 s.open_orders[oid].update(o=o, miss=0)
 
-        # --- orders that vanished from the book: cancelled? ---
-        events.extend(self._cancellation_events(current))
+        events.extend(self._cancellation_events([g for g in gone if g.oid not in {m[1].oid for m in moves}]))
 
         events.sort(key=lambda e: (e.ts, e.priority))
         return events
 
-    def _render_trade(self, g: TradeGroup) -> str:
+    def _render_trade(self, g: TradeGroup, attached: list[dict], holder: dict) -> str:
         pos = None
         if not g.spot and g.kind in ("open", "increase", "flip"):
             try:
                 pos = self.hl.position(g.coin)
             except HyperliquidError as exc:  # context is nice-to-have, the notification is not
                 log.warning("Не удалось получить плечо/ликвидацию для %s: %s", g.coin, exc)
-        return formatting.format_trade(g, pos, self.tz)
+
+        protective = [(o, formatting.order_class(o, pos)) for o in attached]
+        holder["cls"] = {str(o["oid"]): cls for o, cls in protective}
+        return formatting.format_trade(g, pos, self.tz, origin=self._close_origin(g), protective=protective)
+
+    def _close_origin(self, g: TradeGroup) -> str | None:
+        """Take-profit, stop-loss or the trader's own order? Needs the order behind the fill."""
+        if g.spot or g.oid is None or g.kind not in ("reduce", "close", "flip") or g.liquidation:
+            return None
+        try:
+            order = self.hl.order(g.oid)
+        except HyperliquidError as exc:
+            log.warning("Не удалось определить, чем закрыта позиция %s: %s", g.coin, exc)
+            return None
+        return close_origin(order, g) if order else None
 
     def _render_order(self, o: dict, holder: dict) -> str:
         pos = None
@@ -196,9 +278,10 @@ class Monitor:
         st.announced_orders[oid] = self._now_ms()
         st.open_orders[oid] = self._tracked(o, holder.get("cls") or formatting.order_class(o))
 
-    def _cancellation_events(self, current: dict[str, dict]) -> list[_Event]:
+    def _vanished(self, current: dict[str, dict]) -> list[_Gone]:
+        """Ask the exchange what happened to tracked orders that are no longer on the book."""
         s = self.state
-        by_group: dict[tuple[str, str], list[tuple[str, dict, str, int]]] = defaultdict(list)
+        gone: list[_Gone] = []
         for oid in [k for k in s.open_orders if k not in current]:
             tracked = s.open_orders[oid]
             try:
@@ -209,18 +292,62 @@ class Monitor:
             if status in SILENT_ENDINGS:
                 del s.open_orders[oid]
             elif "cancel" in status.lower() or "reject" in status.lower():
-                by_group[(tracked["o"]["coin"], status)].append((oid, tracked["o"], tracked["cls"], ts or self._now_ms()))
+                gone.append(_Gone(oid, tracked["o"], tracked["cls"], status, ts or self._now_ms()))
             else:  # 'open' / 'unknownOid': the order index may lag behind the book for a moment
                 tracked["miss"] += 1
                 if tracked["miss"] >= MAX_UNRESOLVED_CHECKS:
                     log.warning("Ордер %s пропал из списка, а статус так и не определился (%s) — перестаю следить", oid, status)
                     del s.open_orders[oid]
+        return gone
+
+    @staticmethod
+    def _pair_moves(new_orders: dict[str, dict], gone: list[_Gone]) -> list[tuple[dict, _Gone]]:
+        """(new order, cancelled order) pairs that are really one stop/take being moved."""
+        pairs: list[tuple[dict, _Gone]] = []
+        used: set[str] = set()
+        for new in sorted(new_orders.values(), key=lambda o: o.get("timestamp", 0)):
+            cls = formatting.order_class(new)
+            if cls not in MOVABLE_CLASSES:
+                continue
+            candidates = [
+                (abs(new.get("timestamp", 0) - g.ts), g)
+                for g in gone
+                if g.oid not in used
+                and g.status == "canceled"  # cancelled by the trader, not by the exchange
+                and g.cls == cls
+                and g.o["coin"] == new["coin"]
+                and g.o["side"] == new["side"]
+                and abs(new.get("timestamp", 0) - g.ts) <= MOVE_WINDOW_MS
+            ]
+            if candidates:
+                old = min(candidates, key=lambda c: c[0])[1]
+                used.add(old.oid)
+                pairs.append((new, old))
+        return pairs
+
+    def _render_move(self, old: _Gone, new: dict) -> str:
+        pos = None
+        if old.cls == "sl":  # the entry price tells a move to break-even from an ordinary move
+            try:
+                pos = self.hl.position(new["coin"])
+            except HyperliquidError as exc:
+                log.warning("Не удалось получить позицию для %s: %s", new["coin"], exc)
+        return formatting.format_order_moved(old.o, new, old.cls, pos, self.tz)
+
+    def _commit_move(self, st: State, old: _Gone, new: dict) -> None:
+        st.open_orders.pop(old.oid, None)
+        self._commit_order(st, str(new["oid"]), new, {"cls": old.cls})
+
+    def _cancellation_events(self, gone: list[_Gone]) -> list[_Event]:
+        by_group: dict[tuple[str, str], list[_Gone]] = defaultdict(list)
+        for g in gone:
+            by_group[(g.o["coin"], g.status)].append(g)
 
         events = []
         for (_coin, status), rows in by_group.items():
-            oids = [r[0] for r in rows]
-            items = [(r[1], r[2]) for r in rows]
-            ts = min(r[3] for r in rows)
+            oids = [g.oid for g in rows]
+            items = [(g.o, g.cls) for g in rows]
+            ts = min(g.ts for g in rows)
 
             def commit(st: State, oids: list[str] = oids) -> None:
                 for oid in oids:

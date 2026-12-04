@@ -18,6 +18,7 @@ class ConfigError(Exception):
 class Config:
     wallet: str
     poll_interval: float
+    settle_seconds: float
     timezone: str
     state_file: Path
     telegram_token: str | None
@@ -63,6 +64,13 @@ def load_config(env: Mapping[str, str] | None = None, *, require_telegram: bool 
     if interval < 10:
         raise ConfigError("POLL_INTERVAL_SECONDS не может быть меньше 10 (лимиты API)")
 
+    try:
+        settle = float(get("SETTLE_SECONDS") or 10)
+    except ValueError:
+        raise ConfigError("SETTLE_SECONDS должно быть числом") from None
+    if not 0 <= settle <= 60:
+        raise ConfigError("SETTLE_SECONDS должно быть от 0 (не ждать) до 60")
+
     token = get("TELEGRAM_BOT_TOKEN") or None
     chat_id = get("TELEGRAM_CHAT_ID") or None
     thread_raw = get("TELEGRAM_THREAD_ID")
@@ -81,6 +89,7 @@ def load_config(env: Mapping[str, str] | None = None, *, require_telegram: bool 
     return Config(
         wallet=wallet.lower(),
         poll_interval=interval,
+        settle_seconds=settle,
         timezone=get("TIMEZONE") or "UTC",
         state_file=Path(get("STATE_FILE") or "state.json"),
         telegram_token=token,

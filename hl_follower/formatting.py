@@ -88,7 +88,15 @@ def _position_line(pos: dict | None) -> str | None:
     return " · ".join(parts) or None
 
 
-def format_trade(t: TradeGroup, pos: dict | None, tz: tzinfo) -> str:
+def format_trade(
+    t: TradeGroup,
+    pos: dict | None,
+    tz: tzinfo,
+    origin: str | None = None,
+    protective: list[tuple[dict, str]] | None = None,
+) -> str:
+    """origin: how a closing fill happened (key of ORIGIN_LINES); protective: stop/take orders (order, class)
+    placed together with a new position, reported in the same message instead of one message each."""
     coin = f"<b>{esc(t.coin)}</b>"
     fill_line = f"{esc(num(t.size))} @ {esc(px(t.avg_px))} (~{esc(usd(t.notional))})"
     lines: list[str] = []
@@ -125,8 +133,13 @@ def format_trade(t: TradeGroup, pos: dict | None, tz: tzinfo) -> str:
         lines.append(f"Было: {esc(num(abs(t.start_pos)))} · стало: {esc(num(abs(t.end_pos)))}")
         lines.append(_position_line(pos) or "")
 
+    if protective:
+        lines.append("Выставлено на позицию:")
+        lines += [_protective_line(o, cls) for o, cls in protective]
     if t.liquidation:
         lines.insert(0, "💀 <b>ЛИКВИДАЦИЯ</b>")
+    elif origin in ORIGIN_LINES and t.kind in ("reduce", "close", "flip"):
+        lines.insert(1, ORIGIN_LINES[origin])
     if not t.spot and t.kind in ("reduce", "close", "flip"):
         lines.append(f"PnL: {esc(usd(t.closed_pnl, sign=True))}")
     if t.twap:
@@ -138,14 +151,24 @@ def format_trade(t: TradeGroup, pos: dict | None, tz: tzinfo) -> str:
     return "\n".join(line for line in lines if line)
 
 
-# class key -> (icon, title of a new order, noun used in cancellation messages)
+# class key -> (icon, noun). Messages say "Выставлен <noun>" / "Отменён <noun>" so that nobody mistakes
+# a freshly placed stop-loss for a triggered one.
 ORDER_CLASSES = {
-    "sl": ("🛑", "Стоп-лосс", "стоп-лосс"),
-    "tp": ("🎯", "Тейк-профит", "тейк-профит"),
-    "tp_limit": ("🎯", "Тейк-профит (лимитный)", "тейк-профит (лимитный)"),
-    "trigger": ("⏰", "Триггер-ордер", "триггер-ордер"),
-    "close_limit": ("📤", "Лимитный ордер на закрытие", "лимитный ордер на закрытие"),
-    "plain": ("📝", "Новый ордер", "ордер"),
+    "sl": ("🛑", "стоп-лосс"),
+    "tp": ("🎯", "тейк-профит"),
+    "tp_limit": ("🎯", "тейк-профит (лимитный)"),
+    "trigger": ("⏰", "триггер-ордер"),
+    "close_limit": ("📤", "лимитный ордер на закрытие"),
+    "plain": ("📝", "ордер"),
+}
+
+# what closed the position (see trades.close_origin) -> line shown under the headline
+ORIGIN_LINES = {
+    "tp": "🎯 По тейк-профиту",
+    "tp_limit": "🎯 По тейк-профиту (лимитный ордер)",
+    "sl": "🛑 По стоп-лоссу",
+    "limit": "📤 По лимитному ордеру",
+    "manual": "👤 Вручную (рыночный ордер)",
 }
 
 # status reported by Hyperliquid's orderStatus -> human reason. None = cancelled by the user.
@@ -230,15 +253,56 @@ def _order_lines(o: dict) -> list[str]:
     return lines
 
 
+def _order_detail(o: dict) -> str:
+    """'триггер 1565.8 · вся позиция' for trigger orders, '0.05 @ 1650' for limits."""
+    size = Decimal(str(o.get("sz", 0)))
+    trigger = is_trigger_order(o)
+    whole = bool(o.get("isPositionTpsl")) or (trigger and size == 0)
+    size_text = "вся позиция" if whole else num(size)
+    if trigger and "limit" not in o.get("orderType", "").lower():
+        return f"триггер {px(o.get('triggerPx', 0))} · {size_text}"
+    return f"{size_text} @ {px(o.get('limitPx', 0))}"
+
+
+def _protective_line(o: dict, cls: str) -> str:
+    icon, noun = ORDER_CLASSES[cls]
+    return f"{icon} {noun[0].upper() + noun[1:]}: {esc(_order_detail(o))}"
+
+
+BREAKEVEN_TOLERANCE = Decimal("0.003")  # a stop within 0.3% of the entry price is a break-even stop
+
+
+def is_breakeven(stop: dict, pos: dict | None) -> bool:
+    if not pos or not pos.get("entryPx"):
+        return False
+    entry, trigger = Decimal(str(pos["entryPx"])), Decimal(str(stop.get("triggerPx", 0)))
+    return entry > 0 and trigger > 0 and abs(trigger - entry) / entry <= BREAKEVEN_TOLERANCE
+
+
+def format_order_moved(old: dict, new: dict, cls: str, pos: dict | None, tz: tzinfo) -> str:
+    """A stop/take cancelled and re-placed within seconds: one message instead of 'cancelled' + 'placed'."""
+    icon, noun = ORDER_CLASSES[cls]
+    coin = f"<b>{esc(new['coin'])}</b>"
+    if cls == "sl" and is_breakeven(new, pos):
+        title = f"🛡 <b>Стоп-лосс перенесён в безубыток</b> · {coin}"
+    else:
+        title = f"🔀 <b>{noun[0].upper() + noun[1:]} перенесён</b> · {coin}"
+    lines = [title, f"Было: {esc(_order_detail(old))}", f"Стало: {esc(_order_detail(new))}"]
+    if cls == "sl" and pos and pos.get("entryPx"):
+        lines.append(f"Цена входа: {esc(px(pos['entryPx']))}")
+    lines.append(esc(fmt_time(new.get("timestamp", 0), tz)))
+    return "\n".join(lines)
+
+
 def format_order(o: dict, tz: tzinfo, cls: str | None = None) -> str:
-    icon, title, _ = ORDER_CLASSES[cls or order_class(o)]
-    lines = [f"{icon} <b>{title}</b> · <b>{esc(o['coin'])}</b>", *_order_lines(o)]
+    icon, noun = ORDER_CLASSES[cls or order_class(o)]
+    lines = [f"{icon} <b>Выставлен {noun}</b> · <b>{esc(o['coin'])}</b>", *_order_lines(o)]
     lines.append(esc(fmt_time(o.get("timestamp", 0), tz)))
     return "\n".join(lines)
 
 
 def _short_order(o: dict, cls: str) -> str:
-    noun = ORDER_CLASSES[cls][2]
+    noun = ORDER_CLASSES[cls][1]
     size = Decimal(str(o.get("sz", 0)))
     whole = bool(o.get("isPositionTpsl")) or (is_trigger_order(o) and size == 0)
     lower = o.get("orderType", "").lower()
@@ -256,7 +320,7 @@ def format_cancellations(items: list[tuple[dict, str]], status: str, ts: int, tz
     coin = f"<b>{esc(items[0][0]['coin'])}</b>"
     if len(items) == 1:
         o, cls = items[0]
-        lines = [f"🚫 <b>Отменён {ORDER_CLASSES[cls][2]}</b> · {coin}", *_order_lines(o)]
+        lines = [f"🚫 <b>Отменён {ORDER_CLASSES[cls][1]}</b> · {coin}", *_order_lines(o)]
     else:
         lines = [f"🚫 <b>Отменено ордеров: {len(items)}</b> · {coin}"]
         lines += [f"• {esc(_short_order(o, cls))}" for o, cls in items[:MAX_LISTED_CANCELS]]

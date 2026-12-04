@@ -96,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.replay:
         now = int(time.time() * 1000)
         state = State(initialized=True, last_poll_ms=now - int(args.replay * 3600 * 1000) + 10 * 60 * 1000)
-        monitor = Monitor(hl, notifier, StateStore(None), tz)
+        monitor = Monitor(hl, notifier, StateStore(None), tz, settle_seconds=0)  # history: nothing to wait for
         monitor.state = state  # in-memory only: the real state file is untouched
         n = monitor.poll_once()
         log.info("Показано событий: %d", n)
@@ -104,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # --dry-run must never advance the real state file, otherwise a later real run would skip those events
     store = StateStore(None if args.dry_run else cfg.state_file)
-    monitor = Monitor(hl, notifier, store, tz)
+    monitor = Monitor(hl, notifier, store, tz, settle_seconds=cfg.settle_seconds)
 
     if args.once:
         monitor.poll_once()

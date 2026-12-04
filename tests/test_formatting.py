@@ -65,7 +65,7 @@ class TradeTextTests(unittest.TestCase):
 class OrderTextTests(unittest.TestCase):
     def test_limit(self):
         t = F.format_order(order(sz="0.5", px="1500", tif="Alo"), UTC)
-        self.assertIn("📝 <b>Новый ордер</b> · <b>ETH</b>", t)
+        self.assertIn("📝 <b>Выставлен ордер</b> · <b>ETH</b>", t)
         self.assertIn("BUY Limit · 0.5 @ 1500 (ALO)", t)
         self.assertIn("Сумма: ~$750.00", t)
 
@@ -73,7 +73,8 @@ class OrderTextTests(unittest.TestCase):
         o = order(side="A", sz="0.0", otype="Stop Market", isTrigger=True, isPositionTpsl=True, reduceOnly=True,
                   triggerPx="50000.0", triggerCondition="Price below 50000")
         t = F.format_order(o, UTC)
-        self.assertIn("🛑 <b>Стоп-лосс</b>", t)
+        self.assertIn("🛑 <b>Выставлен стоп-лосс</b>", t)
+        self.assertNotIn("<b>Стоп-лосс</b>", t)  # must not read like a triggered stop
         self.assertIn("SELL Stop Market · вся позиция", t)
         self.assertIn("Триггер: Price below 50000 → по рынку", t)
         self.assertIn("reduce-only (закрывает LONG)", t)
@@ -82,7 +83,7 @@ class OrderTextTests(unittest.TestCase):
         o = order(side="B", sz="2", px="80", otype="Take Profit Limit", isTrigger=True, reduceOnly=True,
                   triggerPx="81", triggerCondition="Price below 81")
         t = F.format_order(o, UTC)
-        self.assertIn("🎯 <b>Тейк-профит</b>", t)
+        self.assertIn("🎯 <b>Выставлен тейк-профит</b>", t)
         self.assertIn("BUY Take Profit Limit · 2 @ 80", t)
         self.assertIn("закрывает SHORT", t)
         self.assertNotIn("по рынку", t)
@@ -119,10 +120,10 @@ class OrderClassTests(unittest.TestCase):
 
     def test_titles(self):
         t = F.format_order(self.limit("A", "110", sz="0.5"), UTC, "tp_limit")
-        self.assertIn("🎯 <b>Тейк-профит (лимитный)</b>", t)
+        self.assertIn("🎯 <b>Выставлен тейк-профит (лимитный)</b>", t)
         self.assertIn("SELL Limit · 0.5 @ 110", t)
-        self.assertIn("🎯 <b>Тейк-профит</b>", F.format_order(order(otype="Take Profit Market", isTrigger=True, triggerPx="1"), UTC))
-        self.assertIn("🛑 <b>Стоп-лосс</b>", F.format_order(order(otype="Stop Market", isTrigger=True, triggerPx="1"), UTC))
+        self.assertIn("🎯 <b>Выставлен тейк-профит</b>", F.format_order(order(otype="Take Profit Market", isTrigger=True, triggerPx="1"), UTC))
+        self.assertIn("🛑 <b>Выставлен стоп-лосс</b>", F.format_order(order(otype="Stop Market", isTrigger=True, triggerPx="1"), UTC))
 
 
 class CancellationTextTests(unittest.TestCase):
@@ -157,6 +158,76 @@ class CancellationTextTests(unittest.TestCase):
         sl = order(side="A", sz="0.0", otype="Stop Market", isTrigger=True, isPositionTpsl=True, triggerPx="48000")
         t = F.format_cancellations([(sl, "sl"), (order(), "plain")], "canceled", 1, UTC)
         self.assertIn("• стоп-лосс SELL вся позиция триггер 48000", t)
+
+
+class CloseOriginTextTests(unittest.TestCase):
+    def close(self, origin):
+        g = group_fills([fill(coin="xyz:SILVER", side="B", sz="2.19", px="44.303", start="-4.37", dir="Close Short",
+                              closedPnl="0.9", crossed=False)])[0]
+        return F.format_trade(g, None, UTC, origin=origin)
+
+    def test_partial_close_by_take_profit_says_so_right_under_the_headline(self):
+        lines = self.close("tp_limit").split("\n")
+        self.assertEqual(lines[0], "➖ <b>Частичное закрытие</b> · SHORT <b>xyz:SILVER</b>")
+        self.assertEqual(lines[1], "🎯 По тейк-профиту (лимитный ордер)")
+        self.assertIn("Остаток: 2.18", lines)
+
+    def test_every_origin_has_a_distinct_line(self):
+        texts = {o: self.close(o).split("\n")[1] for o in ("tp", "tp_limit", "sl", "limit", "manual")}
+        self.assertEqual(len(set(texts.values())), 5)
+        self.assertIn("стоп-лосс", texts["sl"])
+        self.assertIn("Вручную", texts["manual"])
+
+    def test_unknown_origin_adds_nothing(self):
+        self.assertEqual(self.close(None).split("\n")[1], "Закрыто: 2.19 @ 44.303 (~$97.02)")
+
+    def test_origin_is_not_shown_for_opening_trades(self):
+        g = group_fills([fill(sz="1", start="0")])[0]
+        self.assertNotIn("По тейк-профиту", F.format_trade(g, None, UTC, origin="tp"))
+
+
+class ProtectiveBlockTests(unittest.TestCase):
+    def test_stop_and_take_ride_along_with_the_new_position(self):
+        g = group_fills([fill(coin="ETH", sz="0.5", px="1500", start="0")])[0]
+        sl = order(oid=2, coin="ETH", side="A", sz="0.0", otype="Stop Market", isTrigger=True, isPositionTpsl=True, triggerPx="1400")
+        tp = order(oid=3, coin="ETH", side="A", sz="0.25", px="1650", reduceOnly=True)
+        t = F.format_trade(g, None, UTC, protective=[(sl, "sl"), (tp, "tp_limit")])
+        lines = t.split("\n")
+        self.assertIn("Выставлено на позицию:", lines)
+        self.assertIn("🛑 Стоп-лосс: триггер 1400 · вся позиция", lines)
+        self.assertIn("🎯 Тейк-профит (лимитный): 0.25 @ 1650", lines)
+        self.assertTrue(lines[-1].startswith("Комиссия"))  # footer stays last
+
+
+class MovedOrderTextTests(unittest.TestCase):
+    OLD = order(oid=1, coin="xyz:SILVER", side="B", sz="4.37", otype="Stop Market", isTrigger=True, reduceOnly=True, triggerPx="47.436")
+    NEW = order(oid=2, coin="xyz:SILVER", side="B", sz="2.18", otype="Stop Market", isTrigger=True, reduceOnly=True, triggerPx="44.749", ts=1796306939853)
+
+    def test_move_next_to_the_entry_price_is_break_even(self):
+        t = F.format_order_moved(self.OLD, self.NEW, "sl", {"entryPx": "44.716"}, UTC)
+        self.assertIn("🛡 <b>Стоп-лосс перенесён в безубыток</b> · <b>xyz:SILVER</b>", t)
+        self.assertIn("Было: триггер 47.436 · 4.37", t)
+        self.assertIn("Стало: триггер 44.749 · 2.18", t)
+        self.assertIn("Цена входа: 44.716", t)
+
+    def test_move_far_from_entry_is_just_a_move(self):
+        t = F.format_order_moved(self.OLD, self.NEW, "sl", {"entryPx": "40"}, UTC)
+        self.assertIn("🔀 <b>Стоп-лосс перенесён</b>", t)
+        self.assertNotIn("безубыток", t)
+
+    def test_without_position_data_it_is_a_plain_move(self):
+        self.assertNotIn("безубыток", F.format_order_moved(self.OLD, self.NEW, "sl", None, UTC))
+
+    def test_take_profit_move_is_never_break_even(self):
+        tp = order(otype="Take Profit Market", isTrigger=True, triggerPx="44.7")
+        t = F.format_order_moved(tp, tp, "tp", {"entryPx": "44.716"}, UTC)
+        self.assertIn("🔀 <b>Тейк-профит перенесён</b>", t)
+        self.assertNotIn("Цена входа", t)
+
+    def test_break_even_threshold(self):
+        be = lambda trig, entry="100": F.is_breakeven({"triggerPx": trig}, {"entryPx": entry})
+        self.assertTrue(be("100.29") and be("99.71") and be("100"))
+        self.assertFalse(be("100.31") or be("95") or be("0"))
 
 
 if __name__ == "__main__":

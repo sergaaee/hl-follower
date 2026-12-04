@@ -28,6 +28,8 @@ class TradeGroup:
     spot: bool = False
     liquidation: bool = False
     twap: bool = False
+    oid: int | None = None  # the order that produced the fills (None for TWAP slices)
+    taker: bool = True  # False when a resting order was filled (maker)
     start_pos: Decimal = ZERO
     end_pos: Decimal = ZERO
 
@@ -106,9 +108,27 @@ def group_fills(fills: Iterable[dict]) -> list[TradeGroup]:
                 spot=spot,
                 liquidation=any(f.get("liquidation") for f in fs),
                 twap=bool(fs[0].get("twapId")),
+                oid=None if fs[0].get("twapId") else fs[0].get("oid"),
+                taker=any(f.get("crossed", True) for f in fs),
                 start_pos=start,
                 end_pos=ZERO if spot else start + net,
             )
         )
     groups.sort(key=lambda g: g.time)
     return groups
+
+
+def close_origin(order: dict, g: TradeGroup) -> str:
+    """What closed (part of) a position: 'tp', 'sl', 'tp_limit', 'limit' or 'manual'.
+
+    `order` is the order that produced the fills (orderStatus of the fill's oid). Hyperliquid keeps the
+    original oid when a trigger order fires, so a triggered take-profit/stop is still typed as such.
+    """
+    otype = order.get("orderType", "").lower()
+    if otype.startswith("take profit"):
+        return "tp"
+    if otype.startswith("stop"):
+        return "sl"
+    if otype == "limit" and not g.taker:  # a resting limit order was hit: a ladder take-profit when in profit
+        return "tp_limit" if g.closed_pnl > 0 else "limit"
+    return "manual"  # market / IOC orders sent by the trader

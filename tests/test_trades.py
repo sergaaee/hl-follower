@@ -1,7 +1,7 @@
 import unittest
 from decimal import Decimal as D
 
-from hl_follower.trades import group_fills
+from hl_follower.trades import close_origin, group_fills
 from tests.helpers import fill
 
 
@@ -72,6 +72,33 @@ class GroupFillsTests(unittest.TestCase):
         g = self.kind(fill(coin="xyz:CL", sz="2", start="0"))
         self.assertFalse(g.spot)
         self.assertEqual(g.kind, "open")
+
+
+class CloseOriginTests(unittest.TestCase):
+    def origin(self, order_type, crossed=True, pnl="1"):
+        g = group_fills([fill(side="A", sz="1", start="1", dir="Close Long", closedPnl=pnl, crossed=crossed)])[0]
+        return close_origin({"orderType": order_type}, g)
+
+    def test_trigger_orders(self):
+        self.assertEqual(self.origin("Take Profit Market"), "tp")
+        self.assertEqual(self.origin("Take Profit Limit"), "tp")
+        self.assertEqual(self.origin("Stop Market", pnl="-5"), "sl")
+        self.assertEqual(self.origin("Stop Limit"), "sl")
+
+    def test_resting_limit_orders(self):
+        self.assertEqual(self.origin("Limit", crossed=False, pnl="2"), "tp_limit")
+        self.assertEqual(self.origin("Limit", crossed=False, pnl="-2"), "limit")
+        self.assertEqual(self.origin("Limit", crossed=False, pnl="0"), "limit")
+
+    def test_orders_the_trader_sent_to_execute_now_are_manual(self):
+        self.assertEqual(self.origin("Market"), "manual")
+        self.assertEqual(self.origin("Limit", crossed=True), "manual")  # IOC / crossing limit
+
+    def test_group_remembers_oid_and_taker_flag(self):
+        g = group_fills([fill(oid=77, crossed=False, tid=1), fill(oid=77, crossed=True, tid=2, start="1")])[0]
+        self.assertEqual((g.oid, g.taker), (77, True))  # any taker fill makes the order a taker
+        self.assertFalse(group_fills([fill(oid=1, crossed=False)])[0].taker)
+        self.assertIsNone(group_fills([fill(oid=1, twapId=5)])[0].oid)
 
 
 if __name__ == "__main__":
